@@ -1100,6 +1100,78 @@ export async function getBusesBetween(fromStation, toStation, onPartial) {
   return mergeBusResults(realtimeResult.buses, realtimeResult.confirmedRouteEnds, finalApproach, fromStation, toStation);
 }
 
+// ETA表示の連続性ガード用の状態（区間×路線×定刻で便を識別）
+// 実測（2026-12-08）: バスが停留所を通過するたびに遅延推定が再計算され、
+// 遅延の回復分（2〜5分）が1サイクルでETAから一気に差し引かれるため、
+// 「残り4分→1分」のような段差が頻発していた。表示上の下落を、
+// 経過時間＋通過した停留所数で説明できる範囲に抑えて平滑化する。
+// 許容量は「アンカー（最後にガードが効かなかった時点の表示値）からの
+// 経過時間」で測る。呼び出しごとの切り上げにすると、段階表示の
+// 途中経過が数秒間隔で届くたびに1分ずつ余分に落ちてしまうため。
+const etaContinuityState = new Map(); // key -> { anchorEta, anchorTs, anchorStops, lastSeen, call }
+let etaContinuityCallSeq = 0;
+
+function applyEtaContinuity(buses, fromStation, toStation) {
+  const now = Date.now();
+  const call = ++etaContinuityCallSeq;
+  // 古い状態を掃除（15分以上見ていない便は対象外）
+  for (const [k, v] of etaContinuityState) {
+    if (now - v.lastSeen > 15 * 60000) etaContinuityState.delete(k);
+  }
+  const segPrefix = `${fromStation}|${toStation}|`;
+  const storedThisCall = new Set();
+  return buses.map(b => {
+    // 対象は走行中バスのみ（時刻表・未出発は定刻ベースで滑らかなため対象外）
+    if (b.isTimetable || b.notDeparted || b.etaMinutes == null) return b;
+    if (b.stopsAway == null || b.stopsAway <= 0) return b;
+    if (b.scheduledHour == null || b.scheduledMinute == null) return b;
+    const schedMin = b.scheduledHour * 60 + b.scheduledMinute;
+    const key = `${segPrefix}${b.routeShort}|${schedMin}`;
+    // 状態参照: 完全一致キー優先。無ければ同路線で定刻±3分以内のキー
+    // （リアルタイムと接近情報で定刻が1〜2分ずれることがあり、ソース切替時も連続性を引き継ぐ）
+    let prev = etaContinuityState.get(key);
+    let prevKey = key;
+    if (!prev) {
+      let bestDiff = Infinity;
+      for (const [k, v] of etaContinuityState) {
+        if (!k.startsWith(`${segPrefix}${b.routeShort}|`)) continue;
+        const m = parseInt(k.slice(k.lastIndexOf('|') + 1), 10);
+        const diff = Math.abs(m - schedMin);
+        if (diff <= 3 && diff < bestDiff) { bestDiff = diff; prev = v; prevKey = k; }
+      }
+    }
+    let eta = b.etaMinutes;
+    if (!prev) {
+      // 初見: そのまま表示し、アンカーとして記録する
+      etaContinuityState.set(key, { anchorEta: eta, anchorTs: now, anchorStops: b.stopsAway, lastSeen: now, call });
+      storedThisCall.add(key);
+      return b;
+    }
+    prev.lastSeen = now;
+    // 同一マージ呼び出し内の重複エントリにはガードも再記録もしない
+    if (prev.call >= call || storedThisCall.has(prevKey)) return b;
+    // 下落の許容下限: アンカー値 − 経過時間 − アンカー以降に通過した停留所数 − 丸め余裕1分
+    const elapsedMin = (now - prev.anchorTs) / 60000;
+    const stopsSinceAnchor = Math.max(0, prev.anchorStops - b.stopsAway);
+    const bound = prev.anchorEta - elapsedMin - stopsSinceAnchor - 1;
+    if (eta >= bound) {
+      // ガード不要: 実値を表示し、ここを新しいアンカーにする
+      if (prevKey !== key) etaContinuityState.delete(prevKey);
+      etaContinuityState.set(key, { anchorEta: eta, anchorTs: now, anchorStops: b.stopsAway, lastSeen: now, call });
+      storedThisCall.add(key);
+      return b;
+    }
+    // ガード発動: 下限までにとどめる（アンカーは据え置き、時間経過で下限が下がり収束する）
+    eta = Math.ceil(bound);
+    if (prevKey !== key) {
+      etaContinuityState.delete(prevKey);
+      etaContinuityState.set(key, prev);
+      storedThisCall.add(key);
+    }
+    return { ...b, etaMinutes: eta };
+  });
+}
+
 // リアルタイム＋接近情報のマージ（方向検証・重複排除・絞り込み・並び替え）
 // 段階表示の途中経過と最終結果で同じ処理を使う
 function mergeBusResults(realtimeBuses, confirmedRouteEnds, approach, fromStation, toStation) {
@@ -1159,7 +1231,7 @@ function mergeBusResults(realtimeBuses, confirmedRouteEnds, approach, fromStatio
   const limitedTimetable = timetableOnly.slice(0, 10);
   const merged = [...realtime, ...approachOnly, ...limitedTimetable];
 
-  return merged
+  const filtered = merged
     // 接近情報など位置を持たないバスにも、残り停留所数の下限だけは全体で適用する
     .map(r => (r.stopsAway != null && r.stopsAway > 0 && r.etaMinutes != null && r.etaMinutes < r.stopsAway)
       ? { ...r, etaMinutes: r.stopsAway }
@@ -1174,7 +1246,9 @@ function mergeBusResults(realtimeBuses, confirmedRouteEnds, approach, fromStatio
       else if (r.etaMinutes !== null && r.etaMinutes < -2) return false;
       if (r.notDeparted && r.etaMinutes !== null && r.etaMinutes > 60) return false;
       return true;
-    })
+    });
+  // ETA表示の連続性ガード（遅延推定の改定による段差を平滑化）を適用してから並び替える
+  return applyEtaContinuity(filtered, fromStation, toStation)
     .sort((a, b) => {
       if (a.notDeparted !== b.notDeparted) return a.notDeparted ? 1 : -1;
       if (a.etaMinutes === null) return 1;
