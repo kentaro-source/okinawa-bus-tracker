@@ -1207,8 +1207,12 @@ function mergeBusResults(realtimeBuses, confirmedRouteEnds, approach, fromStatio
 
   // 重複排除: 同じ路線番号＋近い定刻（±3分）のバスはリアルタイム側を優先
   // 接近情報とBusLocationで定刻が1-2分ずれることがあるため、完全一致ではなく近似マッチ
+  // ただし通過済み（passed）のリアルタイム記録は最終表示から除外されるため重複排除の根拠にしない。
+  // 根拠にすると、発車前のバス（入庫側の到着記録でpassed扱いになったもの）の時刻表便まで消えて便自体が見えなくなる
+  // （2026-12-09実測: 那覇BT→屋富祖で23番09:40・110番10:10が消滅）
   const realtimeByRoute = {};
   for (const b of realtime) {
+    if (b.passed) continue;
     const min = b.scheduledHour * 60 + b.scheduledMinute;
     if (!realtimeByRoute[b.routeShort]) realtimeByRoute[b.routeShort] = [];
     realtimeByRoute[b.routeShort].push(min);
@@ -1226,9 +1230,14 @@ function mergeBusResults(realtimeBuses, confirmedRouteEnds, approach, fromStatio
 
   // 時刻表エントリが多すぎないよう、フィルタ後に最大10本に制限
   // （リアルタイムが薄い時間帯・路線では時刻表が主情報源になるため厚めに残す）
+  // 10本への絞り込みは到着順（eta順）で行う。絞り込み前の並びはのりばSidの取得順で不定のため、
+  // 並び替え前に切ると直近の便が落ちて遠い便だけが残り、更新のたびに表示が変わる
+  // （2026-12-09実測: 那覇BT→屋富祖で11件→3件に急減し、残りは120番・26番の遠い便のみ）
   const timetableOnly = uniqueApproach.filter(b => b.isTimetable);
   const approachOnly = uniqueApproach.filter(b => !b.isTimetable);
-  const limitedTimetable = timetableOnly.slice(0, 10);
+  const limitedTimetable = [...timetableOnly]
+    .sort((a, b) => (a.etaMinutes ?? 9999) - (b.etaMinutes ?? 9999))
+    .slice(0, 10);
   const merged = [...realtime, ...approachOnly, ...limitedTimetable];
 
   const filtered = merged
