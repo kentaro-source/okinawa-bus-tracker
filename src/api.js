@@ -1088,10 +1088,15 @@ export async function getBusesBetween(fromStation, toStation, onPartial) {
     try {
       const extra = await getDepartureTimetableBuses(fromStation, realtimeResult.fromStationSids);
       if (extra.length > 0) {
-        const existing = new Set(finalApproach.map(b => `${b.routeShort}-${b.scheduledTime}-${b.destination}`));
+        // 重複判定は路線＋定刻のみで行う。行き先文字列を含めると、接近情報側で
+        // 「（終点）」が除去された行き先（例: 宜野湾営業所）と時刻表側の
+        // 「宜野湾営業所（終点）」が不一致となり、同一便が approach と timetable
+        // の2枚で表示されてしまう（2026-12-10実測: 県庁北口→屋富祖 26番09:31ほか）。
+        // getApproachBuses内の approachKeys も路線＋定刻で判定しているため整合する
+        const existing = new Set(finalApproach.map(b => `${b.routeShort}-${b.scheduledTime}`));
         finalApproach = [
           ...finalApproach,
-          ...extra.filter(b => !existing.has(`${b.routeShort}-${b.scheduledTime}-${b.destination}`)),
+          ...extra.filter(b => !existing.has(`${b.routeShort}-${b.scheduledTime}`)),
         ];
       }
     } catch {}
